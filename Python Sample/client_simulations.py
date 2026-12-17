@@ -22,6 +22,7 @@ import zipfile
 import sys
 import time
 import uuid
+import webbrowser
 from enum import Enum
 from pathlib import Path
 from typing import Union, List, Optional, cast, Any
@@ -157,6 +158,12 @@ ANTENNA_MAP = {}
 MODEL_MAP = {}
 ACCESS_TOKEN = None
 REFRESH_TOKEN = None
+
+# Values of grantType: log in with a browser, or service account for the automated scripts
+DEVICE_CODE = "device_code"
+CLIENT_CREDENTIALS = "client_credentials"
+# Secret of the service account, when the input file has no clientSecret
+CLIENT_SECRET_VARIABLE = "BWS_CLIENT_SECRET"
 AUTHENTICATION = None
 
 LOGGER = logging.getLogger(__name__)
@@ -1520,32 +1527,55 @@ def get_access_token(authentication_data: Optional[dict], logger: logging.Logger
     @return: {str} access token provided
     """
 
-    global ACCESS_TOKEN, REFRESH_TOKEN
-    if ACCESS_TOKEN is not None:
-        return ACCESS_TOKEN
-    authentication_data = cast(dict, authentication_data)
-    payload = {
-        "grant_type": "password",
-        "client_id": authentication_data["clientId"],
-        "username": authentication_data["username"],
-        "password": authentication_data["password"]
-    }
+    if ACCESS_TOKEN is None:
+        authentication_data = cast(dict, authentication_data)
+        grant_type = authentication_data.get("grantType", DEVICE_CODE)
+        if grant_type == DEVICE_CODE:
+            response = login_with_browser(authentication_data, logger)
+        elif grant_type == CLIENT_CREDENTIALS:
+            secret = authentication_data.get("clientSecret", os.environ.get(CLIENT_SECRET_VARIABLE))
+            response = call_identity_provider(authentication_data["url"],
+                                              {**authentication_data, "clientSecret": secret},
+                                              {"grant_type": "client_credentials"})
+        else:
+            logger.error("Unknown grantType %s, expected %s or %s", grant_type, DEVICE_CODE,
+                         CLIENT_CREDENTIALS)
+            sys.exit(errno.EINVAL)
+        store_tokens(response, "access token", logger)
+    return cast(str, ACCESS_TOKEN)
 
-    response = requests.post(
-        authentication_data["url"],
-        data=payload,
-        timeout=30
-    )
 
-    json_response = response.json()
+def login_with_browser(authentication_data: dict, logger: logging.Logger) -> requests.Response:
+    """
+    @summary: Let the user log in with a browser, on this computer or another one
+              (OAuth 2.0 device authorization grant)
+    @param authentication_data: {dict} authentication data
+    @param logger: {logging.Logger} logger
+    @return: {requests.Response} response of the token endpoint, once the user has answered
+    """
 
-    if response.status_code == 200:
-        ACCESS_TOKEN = json_response["access_token"]
-        REFRESH_TOKEN = json_response["refresh_token"]
-    else:
-        logger.error("Error call get access token: %s", json_response["error_description"])
-        sys.exit(errno.EINVAL)
-    return ACCESS_TOKEN
+    device_url = authentication_data["url"].removesuffix("/token") + "/auth/device"
+    response = call_identity_provider(device_url, authentication_data, {"scope": "openid"})
+    if response.status_code != 200:
+        return response
+
+    device = response.json()
+    logger.info("Log in with your browser: %s (code %s)", device["verification_uri_complete"],
+                device["user_code"])
+    webbrowser.open(device["verification_uri_complete"])
+
+    interval = device.get("interval", 5)
+    while True:
+        time.sleep(interval)
+        response = call_identity_provider(authentication_data["url"], authentication_data, {
+            "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+            "device_code": device["device_code"]
+        })
+        error = None if response.status_code == 200 else response.json().get("error")
+        if error == "slow_down":
+            interval += 5
+        elif error != "authorization_pending":
+            return response
 
 
 def refresh_token(authentication_data: Optional[dict], logger: logging.Logger) -> None:
@@ -1555,32 +1585,57 @@ def refresh_token(authentication_data: Optional[dict], logger: logging.Logger) -
     @param logger: {logging.Logger} logger
     """
 
-    global ACCESS_TOKEN, REFRESH_TOKEN
+    global ACCESS_TOKEN
+    authentication_data = cast(dict, authentication_data)
+    if authentication_data.get("grantType") == CLIENT_CREDENTIALS:
+        # No refresh token with this grant: ask for a new access token
+        ACCESS_TOKEN = None
+        get_access_token(authentication_data, logger)
+        return
+
     if REFRESH_TOKEN is None:
         logger.error("Error call refresh token : refresh token is empty")
         sys.exit(errno.EINVAL)
 
-    authentication_data = cast(dict, authentication_data)
-    payload = {
+    response = call_identity_provider(authentication_data["url"], authentication_data, {
         "grant_type": "refresh_token",
-        "client_id": authentication_data["clientId"],
         "refresh_token": REFRESH_TOKEN
-    }
+    })
+    store_tokens(response, "refresh token", logger)
 
-    response = requests.post(
-        authentication_data["url"],
-        data=payload,
-        timeout=30
-    )
 
+def call_identity_provider(url: str, authentication_data: dict, payload: dict) -> requests.Response:
+    """
+    @summary: Call the identity provider as the configured client
+    @param url: {str} url of the endpoint
+    @param authentication_data: {dict} authentication data
+    @param payload: {dict} parameters of the endpoint
+    @return: {requests.Response} response of the identity provider
+    """
+
+    payload = {**payload, "client_id": authentication_data["clientId"]}
+    # A public client has no secret
+    if authentication_data.get("clientSecret"):
+        payload["client_secret"] = authentication_data["clientSecret"]
+    return requests.post(url, data=payload, timeout=30)
+
+
+def store_tokens(response: requests.Response, name: str, logger: logging.Logger) -> None:
+    """
+    @summary: Keep the tokens provided by the identity provider, exit if it refused
+    @param response: {requests.Response} response of the token endpoint
+    @param name: {str} name of the requested token, for the error message
+    @param logger: {logging.Logger} logger
+    """
+
+    global ACCESS_TOKEN, REFRESH_TOKEN
     json_response = response.json()
-
-    if response.status_code == 200:
-        ACCESS_TOKEN = json_response["access_token"]
-        REFRESH_TOKEN = json_response["refresh_token"]
-    else:
-        logger.error("Error call get refresh token: %s", json_response["error_description"])
+    if response.status_code != 200:
+        logger.error("Error call get %s: %s", name,
+                     json_response.get("error_description", json_response.get("error")))
         sys.exit(errno.EINVAL)
+    ACCESS_TOKEN = json_response["access_token"]
+    REFRESH_TOKEN = json_response.get("refresh_token")
 
 
 def get_error_message(response: dict) -> str:

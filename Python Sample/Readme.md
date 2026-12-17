@@ -1,5 +1,5 @@
 # How to run the python client ?
-You can run python client through any python 3 environment.
+You can run python client through any python 3.9 (or later) environment.
 
 ## Build your csv file with network information
 Network file (.csv) must reference antenna and propagation model defined in input.json file
@@ -9,10 +9,22 @@ Network file (.csv) must reference antenna and propagation model defined in inpu
 
 ## Configure input.json file
 You can set in input.json all simulation parameters. Main parameters to adjust and check are :
-- credential : insert your LOGIN and PASSWORD
 - add antennas if needed
 - network file (.csv)
 Propagation model and antenna used in network file must be configured in input.json
+
+## Authentication
+By default, the python client prints a link and opens it in a browser. Log in and grant the access: the python client then goes on by itself.
+The link can also be opened on another computer, for instance when the python client runs on a remote server.
+Your username and password are never given to the python client: the "username" and "password" fields of the previous versions are ignored.
+
+**Warning**: grant the access only if you have just launched the python client yourself, and never from a link received from someone else: the access would be given to the person who sent it.
+
+An automated script, which cannot use a browser, authenticates with a service account instead. In the "authentication" section of input.json :
+- set "grantType" to "client_credentials" (default value : "device_code")
+- set "clientId" to the client of the service account
+
+The secret of the service account is read from the BWS_CLIENT_SECRET environment variable, unless "clientSecret" is set in input.json. Keep this secret out of the shared files.
 
 ## Run python script
 ### On Linux environment
